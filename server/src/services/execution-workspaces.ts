@@ -4224,6 +4224,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             checkedAt: new Date(inspectionStartedAt).toISOString(), recheckAt: recheckAt === null ? null : new Date(recheckAt).toISOString() };
           await recordTerminalWorkspaceHold(db, workspace.id, hold);
           setTerminalWorkspaceDeadline(workspace.id, recheckAt, pendingCompactionAt);
+        } else if (keepReason) {
+          // A local workspace has no plugin hold fingerprint, so nothing else moves
+          // its deadline off the already-past archive deadline. Drop the recheck so
+          // only a pending compaction deadline remains; a hint re-targets it.
+          setTerminalWorkspaceDeadline(workspace.id, null, pendingCompactionAt);
         }
         if (keepReason === "local_data") {
           result.skippedUndelivered += 1;
