@@ -643,6 +643,109 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     expect(service.takeDueTerminalWorkspaceTargets()).toEqual({ workspaceIds: [], rotation: false });
   });
 
+  describe("reaper git scan reuse", () => {
+    const statusScans = (spy: { mock: { calls: Array<[{ operation: string; fairnessKeys?: readonly string[] }]> } }, workspaceId: string) =>
+      spy.mock.calls.map(([input]) => input).filter((input) =>
+        input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${workspaceId}`));
+    // Scans that really ran git: a cache hit or a joined in-flight scan is not one.
+    const executedStatusScans = async (
+      spy: { mock: { calls: Array<[{ operation: string; fairnessKeys?: readonly string[] }]>; results: Array<{ value: unknown }> } },
+      workspaceId: string,
+    ) => {
+      const results = await Promise.all(spy.mock.results.map((entry) => entry.value as Promise<{ cacheHit: boolean; singleFlightJoined: boolean }>));
+      return spy.mock.calls.filter(([input], index) =>
+        input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${workspaceId}`)
+        && !results[index]!.cacheHit && !results[index]!.singleFlightJoined);
+    };
+
+    it("runs one git status for two sweeps of a refused workspace, while close readiness stays fresh", async () => {
+      const seed = await seedTerminalWorkspace();
+      const id = seed.executionWorkspaceId;
+      const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      try {
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        expect(await executedStatusScans(scan, id)).toHaveLength(1);
+        // The sweep's scan is shared: cached for the scheduler's maximum and not isolated from other callers.
+        expect(statusScans(scan, id)[0]).toMatchObject({ cacheTtlMs: 60_000 });
+        expect(statusScans(scan, id)[0]!.bypassSingleFlight).toBeFalsy();
+
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        expect(statusScans(scan, id)).toHaveLength(2);
+        expect(await executedStatusScans(scan, id)).toHaveLength(1);
+
+        // The close dialog must never consume the sweep's cached scan.
+        await service.getCloseReadiness(id);
+        expect(statusScans(scan, id)[2]).toMatchObject({ cacheTtlMs: 0, bypassSingleFlight: true });
+        expect(await executedStatusScans(scan, id)).toHaveLength(2);
+
+        // ...and the next sweep still reuses the first scan rather than the fresh one.
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        expect(await executedStatusScans(scan, id)).toHaveLength(2);
+      } finally { scan.mockRestore(); }
+    });
+
+    it("re-scans fresh and unshared before archiving a workspace the cached scan found clean", async () => {
+      const seed = await seedTerminalWorkspace({ mergedPr: true });
+      const service = svc;
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      try {
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 1 });
+        const scans = statusScans(scan, seed.executionWorkspaceId);
+        expect(scans[0]).toMatchObject({ cacheTtlMs: 60_000 });
+        expect(scans[1]).toMatchObject({ cacheTtlMs: 0, bypassSingleFlight: true });
+        await expect(fs.access(seed.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally { scan.mockRestore(); }
+    });
+
+    it("does not archive a workspace that became dirty after the cached scan", async () => {
+      const seed = await seedTerminalWorkspace({ mergedPr: true });
+      const service = svc;
+      const originalRun = workspaceGitOperationScheduler.run.bind(workspaceGitOperationScheduler);
+      let scanCount = 0;
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run").mockImplementation(async (input) => {
+        const result = await originalRun(input);
+        if (input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${seed.executionWorkspaceId}`) && (scanCount += 1) === 1) {
+          await fs.writeFile(path.join(seed.worktreePath, "late-work.txt"), "unsaved\n", "utf8");
+        }
+        return result;
+      });
+      try {
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        expect(scanCount).toBe(2);
+        await expect(fs.access(path.join(seed.worktreePath, "late-work.txt"))).resolves.toBeUndefined();
+        const [row] = await db.select({ status: executionWorkspaces.status }).from(executionWorkspaces)
+          .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+        expect(row?.status).toBe("active");
+        expect(service.takeDueTerminalWorkspaceTargets().workspaceIds).toEqual([]);
+      } finally { scan.mockRestore(); }
+    });
+
+    it("does not remove a local directory that became dirty after the cached scan", async () => {
+      // A local_fs directory has no later git-state fence before removal, so the
+      // fresh re-scan is the only guard.
+      const seed = await seedTerminalWorkspace({ mergedPr: true });
+      await db.update(executionWorkspaces).set({ providerType: "local_fs", metadata: { createdByRuntime: true } })
+        .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+      const service = svc;
+      const originalRun = workspaceGitOperationScheduler.run.bind(workspaceGitOperationScheduler);
+      let scanCount = 0;
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run").mockImplementation(async (input) => {
+        const result = await originalRun(input);
+        if (input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${seed.executionWorkspaceId}`) && (scanCount += 1) === 1) {
+          await fs.writeFile(path.join(seed.worktreePath, "late-work.txt"), "unsaved\n", "utf8");
+        }
+        return result;
+      });
+      try {
+        const sweep = await service.sweepTerminalWorkspaces();
+        expect(scanCount).toBe(2);
+        expect(sweep).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        await expect(fs.access(path.join(seed.worktreePath, "late-work.txt"))).resolves.toBeUndefined();
+      } finally { scan.mockRestore(); }
+    });
+  });
+
   it("invalidates a candidate backoff after its real PR producer commits", async () => {
     const seed = await seedTerminalWorkspace();
     const service = executionWorkspaceService(db, {
@@ -1095,7 +1198,8 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     const statusSpy = vi.spyOn(workspaceGitOperationScheduler, "run")
       .mockImplementation(async (input) => {
         statusScanCount += 1;
-        if (statusScanCount > 1) throw new Error("scan timed out");
+        // Scan 1 is the sweep's reusable scan and scan 2 its fresh pre-archive re-scan.
+        if (statusScanCount > 2) throw new Error("scan timed out");
         return originalRun(input);
       });
 
