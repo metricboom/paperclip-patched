@@ -407,6 +407,13 @@ export type ExecutionWorkspaceServiceOptions = {
   inspectGitCloseReadiness?: typeof inspectGitCloseReadiness;
 };
 
+// How long the reaper may reuse a working-tree status scan (and share one in
+// flight). This is the scheduler's own cap. Only a result that REFUSES a
+// workspace may rest on a reused scan; see the fresh re-scan in the sweep.
+const TERMINAL_SWEEP_GIT_SCAN_REUSE_MS = 60_000;
+
+type GitScanReuseOptions = { reuseRecentScanMs?: number };
+
 function parseGitHubRepository(repoUrl: string | null) {
   if (!repoUrl) return null;
   const match = /^(?:https?:\/\/(?:www\.)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(repoUrl.trim());
@@ -602,14 +609,19 @@ async function runExpensiveGitStatus(input: {
   cwd: string;
   operation: string;
   fairnessKeys?: readonly string[];
+  // Reuse a recent shared scan instead of running a private, uncached one. Only
+  // a caller that never acts on a "clean" answer without a fresh re-check may
+  // set this.
+  reuseRecentScanMs?: number;
 }) {
+  const reuse = input.reuseRecentScanMs !== undefined && input.reuseRecentScanMs > 0;
   return workspaceGitOperationScheduler.run({
     workspacePath: input.cwd,
     args: input.args,
     operation: input.operation,
     fairnessKeys: input.fairnessKeys,
-    cacheTtlMs: 0,
-    bypassSingleFlight: true,
+    cacheTtlMs: reuse ? input.reuseRecentScanMs : 0,
+    bypassSingleFlight: !reuse,
     // Nested task worktrees can exceed the scheduler's 1 MiB default.
     // Keep exact file counts for readiness and reconciliation checks.
     maxStdoutBytes: 32 * 1024 * 1024,
@@ -986,7 +998,7 @@ async function quarantineRestoreDirtyWorkspaceBranch(input: {
   }
 }
 
-async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<{
+async function inspectGitCloseReadiness(workspace: ExecutionWorkspace, scanOptions: GitScanReuseOptions = {}): Promise<{
   git: ExecutionWorkspaceCloseGitReadiness | null;
   warnings: string[];
   statusInspectionSucceeded: boolean;
@@ -1086,6 +1098,7 @@ async function inspectGitCloseReadiness(workspace: ExecutionWorkspace): Promise<
           `workspace:${workspace.id}`,
           ...(workspace.sourceIssueId ? [`issue:${workspace.sourceIssueId}`] : []),
         ],
+        reuseRecentScanMs: scanOptions.reuseRecentScanMs,
       })).stdout;
       for (const line of statusOutput.split(/\r?\n/)) {
         if (!line) continue;
@@ -1585,12 +1598,16 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   const destroyRemoteLease: DestroyRemoteWorkspaceLease = input => opts.destroyRemoteWorkspaceLease
     ? opts.destroyRemoteWorkspaceLease(input)
     : import("./environment-runtime.js").then(({ environmentRuntimeService }) => environmentRuntimeService(db).destroyRemoteWorkspaceLease(input));
-  async function inspectWorkspace(workspace: ExecutionWorkspace, recoveryPullRequest?: { number: number; headSha: string }) {
+  async function inspectWorkspace(workspace: ExecutionWorkspace, recoveryPullRequest?: { number: number; headSha: string },
+    scanOptions: GitScanReuseOptions = {}) {
     if (readRemoteWorkspaceAuthority(workspace.metadata)) {
       const state = await inspectRemoteWorkspacePersistence(db, workspace);
       return { statusInspectionSucceeded: state.ready, warnings: state.reason ? [state.reason] : [], git: null };
     }
-    if (workspace.providerType !== "plugin") return (opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness)(workspace);
+    if (workspace.providerType !== "plugin") {
+      const inspectGit = opts.inspectGitCloseReadiness ?? inspectGitCloseReadiness;
+      return scanOptions.reuseRecentScanMs ? inspectGit(workspace, scanOptions) : inspectGit(workspace);
+    }
     const [row] = await db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, workspace.id), eq(executionWorkspaces.companyId, workspace.companyId)));
     if (!row) throw notFound("Workspace is unavailable");
     let state;
@@ -4173,8 +4190,14 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           : `workspace:${workspace.id}`;
         let inspection = readinessByWorkingTree.get(readinessKey);
         const inspectionStartedAt = now().getTime();
+        // The sweep may reuse a recent shared working-tree scan, but only to
+        // REFUSE a workspace. A reused answer never authorizes archive or removal:
+        // before either, the loop below re-scans fresh and recomputes the verdict
+        // from that scan. Plugin and remote workspaces never run a git scan here.
+        const reusesGitScan = workspace.providerType !== "plugin" && !remoteWorkspace;
         if (!inspection) {
-          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
+          inspection = inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest,
+            reusesGitScan ? { reuseRecentScanMs: TERMINAL_SWEEP_GIT_SCAN_REUSE_MS } : {});
           readinessByWorkingTree.set(readinessKey, inspection);
         }
         const inspected = await inspection;
@@ -4196,7 +4219,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedUndelivered += 1;
           continue;
         }
-        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
+        let assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
         if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition
@@ -4213,8 +4236,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedNonTerminalTree += 1;
           continue;
         }
-        const keepReason = assessment.workspaceDirty ? "local_data" as const
-          : assessment.deliveryState !== "merged_via_pr" && assessment.deliveryState !== "merged_by_ancestry" ? "unmerged" as const : null;
+        const refusalReason = (assessed: typeof assessment) => assessed.workspaceDirty ? "local_data" as const
+          : assessed.deliveryState !== "merged_via_pr" && assessed.deliveryState !== "merged_by_ancestry" ? "unmerged" as const : null;
+        const keepReason = refusalReason(assessment);
         if (keepReason && holdFingerprint) {
           const headSha = git?.headSha ?? null;
           const checks = priorHold?.reason === keepReason && priorHold.fingerprint === holdFingerprint && priorHold.headSha === headSha
@@ -4224,6 +4248,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             checkedAt: new Date(inspectionStartedAt).toISOString(), recheckAt: recheckAt === null ? null : new Date(recheckAt).toISOString() };
           await recordTerminalWorkspaceHold(db, workspace.id, hold);
           setTerminalWorkspaceDeadline(workspace.id, recheckAt, pendingCompactionAt);
+        } else if (keepReason) {
+          // A local workspace has no plugin hold fingerprint, so nothing else moves
+          // its deadline off the already-past archive deadline. Drop the recheck so
+          // only a pending compaction deadline remains; a hint re-targets it.
+          setTerminalWorkspaceDeadline(workspace.id, null, pendingCompactionAt);
         }
         if (keepReason === "local_data") {
           result.skippedUndelivered += 1;
@@ -4316,6 +4345,30 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedActiveRun += 1;
           terminalWorkspaceDeadlines.delete(workspace.id);
           continue;
+        }
+        if (reusesGitScan) {
+          // Everything above only refused or deferred. From here the sweep archives
+          // and removes files, and a local_fs directory has no later git-state
+          // fence (assertTerminalCleanupGitStateUnchanged returns early for it).
+          // The scan above may be up to a minute old and shared, so it cannot
+          // authorize this: run a fresh, unshared scan, bypassing the per-sweep
+          // memo, and continue with the values it produces.
+          const fresh = await inspectWorkspace(toExecutionWorkspace(workspace), recoveryPullRequest);
+          if (!fresh.statusInspectionSucceeded
+            || (deliveryCandidate && (fresh.git?.headSha !== deliveryCandidate.headSha || fresh.git.branchName !== workspace.branchName))) {
+            result.skippedUndelivered += 1;
+            continue;
+          }
+          assessment = await assessDelivery(workspace, fresh.git, issueTree, deliveryProof);
+          if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
+            result.skippedNonTerminalTree += 1;
+            continue;
+          }
+          if (refusalReason(assessment)) {
+            setTerminalWorkspaceDeadline(workspace.id, null, pendingCompactionAt);
+            result.skippedUndelivered += 1;
+            continue;
+          }
         }
         result.eligible += 1;
         if (workspace.providerType === "plugin" && isClosedExecutionWorkspaceStatus(workspace.status)) {
