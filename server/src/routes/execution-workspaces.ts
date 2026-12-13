@@ -38,7 +38,7 @@ import {
   LEASED_WORKSPACE_RUNTIME_ACTIONS,
   type WorkspaceRuntimeLeaseClaim,
 } from "../services/index.js";
-import { mergeExecutionWorkspaceConfig, readExecutionWorkspaceConfig } from "../services/execution-workspaces.js";
+import { CLOSE_READINESS_GIT_SCAN_REUSE_MS, mergeExecutionWorkspaceConfig, readExecutionWorkspaceConfig } from "../services/execution-workspaces.js";
 import { parseProjectExecutionWorkspacePolicy } from "../services/execution-workspace-policy.js";
 import { readProjectWorkspaceRuntimeConfig } from "../services/project-workspace-runtime-config.js";
 import {
@@ -202,7 +202,9 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     if (!workspace) return;
     if (!(await assertWorkspacePrivacy(req, res, workspace.id))) return;
     if (!(await assertExecutionWorkspaceReadAllowed(req, res, workspace.companyId))) return;
-    const readiness = await svc.getCloseReadiness(id);
+    // Read-only poll: the close dialog re-asks while it is open. Share and
+    // briefly reuse the git scan; a reused answer can only inform or refuse.
+    const readiness = await svc.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
     if (!readiness) {
       res.status(404).json({ error: "Execution workspace not found" });
       return;
@@ -1233,6 +1235,8 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
     );
 
     if (req.body.status === "archived" && existing.status !== "archived") {
+      // Archiving can destroy a worktree, so this check never reuses a scan:
+      // fresh and unshared, even when a dialog poll just ran.
       const readiness = await svc.getCloseReadiness(existing.id);
       if (!readiness) {
         res.status(404).json({ error: "Execution workspace not found" });

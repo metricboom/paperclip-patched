@@ -34,6 +34,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import {
+  CLOSE_READINESS_GIT_SCAN_REUSE_MS,
   EXECUTION_WORKSPACE_LIFECYCLE_GENERATION_METADATA_KEY,
   EXECUTION_WORKSPACE_REOPEN_PENDING_METADATA_KEY,
   EXECUTION_WORKSPACE_REOPEN_PENDING_SINCE_METADATA_KEY,
@@ -742,6 +743,78 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
         expect(scanCount).toBe(2);
         expect(sweep).toMatchObject({ archived: 0, skippedUndelivered: 1 });
         await expect(fs.access(path.join(seed.worktreePath, "late-work.txt"))).resolves.toBeUndefined();
+      } finally { scan.mockRestore(); }
+    });
+  });
+
+  describe("close-readiness git scan reuse", () => {
+    const statusScans = (spy: { mock: { calls: Array<[{ operation: string; fairnessKeys?: readonly string[] }]> } }, workspaceId: string) =>
+      spy.mock.calls.map(([input]) => input).filter((input) =>
+        input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${workspaceId}`));
+    // Scans that really ran git: a cache hit or a joined in-flight scan is not one.
+    const executedStatusScans = async (
+      spy: { mock: { calls: Array<[{ operation: string; fairnessKeys?: readonly string[] }]>; results: Array<{ value: unknown }> } },
+      workspaceId: string,
+    ) => {
+      const results = await Promise.all(spy.mock.results.map((entry) => entry.value as Promise<{ cacheHit: boolean; singleFlightJoined: boolean }>));
+      return spy.mock.calls.filter(([input], index) =>
+        input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${workspaceId}`)
+        && !results[index]!.cacheHit && !results[index]!.singleFlightJoined);
+    };
+
+    it("runs one git status for repeated close-readiness polls within the reuse window", async () => {
+      const seed = await seedTerminalWorkspace();
+      const id = seed.executionWorkspaceId;
+      const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      try {
+        // Two sequential polls: the second is a cache hit, so one git process ran.
+        await service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
+        await service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
+        // Two concurrent polls: the second joins the in-flight scan.
+        await Promise.all([
+          service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS }),
+          service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS }),
+        ]);
+        const scans = statusScans(scan, id);
+        expect(scans.length).toBeGreaterThanOrEqual(2);
+        for (const input of scans) {
+          expect(input).toMatchObject({ cacheTtlMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
+          expect(input.bypassSingleFlight).toBeFalsy();
+        }
+        expect(await executedStatusScans(scan, id)).toHaveLength(1);
+      } finally { scan.mockRestore(); }
+    });
+
+    it("keeps the default close-readiness check fresh and unshared, even inside the reuse window", async () => {
+      const seed = await seedTerminalWorkspace();
+      const id = seed.executionWorkspaceId;
+      const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      try {
+        await service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
+        // The archive route calls getCloseReadiness without reuse options; it
+        // must run its own scan rather than consume the poll's cached answer.
+        await service.getCloseReadiness(id);
+        expect(statusScans(scan, id)[1]).toMatchObject({ cacheTtlMs: 0, bypassSingleFlight: true });
+        expect(await executedStatusScans(scan, id)).toHaveLength(2);
+      } finally { scan.mockRestore(); }
+    });
+
+    it("never serves the sweep's cached scan to a close-readiness poll", async () => {
+      const seed = await seedTerminalWorkspace();
+      const id = seed.executionWorkspaceId;
+      const service = executionWorkspaceService(db, { workspaceReaperCooldownDays: 0 });
+      const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+      try {
+        // The sweep caches its scan for 60s. A dialog poll accepts only a 30s
+        // answer, so it runs its own scan rather than consuming the sweep's.
+        expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+        await service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
+        expect(await executedStatusScans(scan, id)).toHaveLength(2);
+        // A second poll inside the window does reuse the dialog's own scan.
+        await service.getCloseReadiness(id, { reuseRecentScanMs: CLOSE_READINESS_GIT_SCAN_REUSE_MS });
+        expect(await executedStatusScans(scan, id)).toHaveLength(2);
       } finally { scan.mockRestore(); }
     });
   });
