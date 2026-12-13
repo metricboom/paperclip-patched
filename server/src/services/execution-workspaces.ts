@@ -412,6 +412,12 @@ export type ExecutionWorkspaceServiceOptions = {
 // workspace may rest on a reused scan; see the fresh re-scan in the sweep.
 const TERMINAL_SWEEP_GIT_SCAN_REUSE_MS = 60_000;
 
+// How long a read-only close-readiness poll (the close dialog) may share one
+// scan in flight and reuse a recent result. The same rule holds as for the
+// reaper: a reused scan may only inform or REFUSE. The archive route keeps
+// its fresh, unshared scan, so nothing is ever removed on a cached answer.
+export const CLOSE_READINESS_GIT_SCAN_REUSE_MS = 30_000;
+
 type GitScanReuseOptions = { reuseRecentScanMs?: number };
 
 function parseGitHubRepository(repoUrl: string | null) {
@@ -3371,7 +3377,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       );
     },
 
-    getCloseReadiness: async (id: string): Promise<ExecutionWorkspaceCloseReadiness | null> => {
+    getCloseReadiness: async (id: string, scanOptions: GitScanReuseOptions = {}): Promise<ExecutionWorkspaceCloseReadiness | null> => {
       const workspace = await db
         .select()
         .from(executionWorkspaces)
@@ -3442,7 +3448,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         git,
         warnings: gitWarnings,
         statusInspectionSucceeded,
-      } = await inspectWorkspace(executionWorkspace);
+      } = await inspectWorkspace(executionWorkspace, undefined, scanOptions);
       const { deliveryState } = await assessDelivery(workspace, git);
       const warnings = [...gitWarnings];
       const blockingReasons: string[] = [];

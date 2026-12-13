@@ -272,6 +272,30 @@ describe("WorkspaceGitOperationScheduler", () => {
     });
   });
 
+  it("never serves a cached scan to a caller with a shorter reuse window", async () => {
+    const workspace = await makeWorkspace("ttl-namespaced");
+    let calls = 0;
+    const scheduler = createWorkspaceGitOperationScheduler({
+      runner: async () => ({ stdout: `run:${++calls}`, stderr: "" }),
+      defaultCacheTtlMs: 10_000,
+    });
+    const base = { workspacePath: workspace, args: ["status", "--porcelain=v1"], operation: "test.changed_files" };
+    // A 60s caller (the terminal sweep) populates the cache.
+    await scheduler.run({ ...base, cacheTtlMs: 60_000 });
+    // A 30s caller (a close-readiness poll) must not consume that entry.
+    const thirty = await scheduler.run({ ...base, cacheTtlMs: 30_000 });
+    expect(thirty.cacheHit).toBe(false);
+    expect(calls).toBe(2);
+    // The 30s caller does reuse its own entry inside the window.
+    const thirtyAgain = await scheduler.run({ ...base, cacheTtlMs: 30_000 });
+    expect(thirtyAgain).toMatchObject({ cacheHit: true, stdout: thirty.stdout });
+    expect(calls).toBe(2);
+    // And the 60s caller still reuses its own entry.
+    const sixty = await scheduler.run({ ...base, cacheTtlMs: 60_000 });
+    expect(sixty).toMatchObject({ cacheHit: true, stdout: "run:1" });
+    expect(calls).toBe(2);
+  });
+
   it("serves cached results until TTL expiry and evicts least-recently-used entries", async () => {
     const firstWorkspace = await makeWorkspace("same-name");
     const secondWorkspace = await makeWorkspace("same-name");

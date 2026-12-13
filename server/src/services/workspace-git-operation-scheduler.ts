@@ -228,6 +228,7 @@ function scanKey(input: {
   timeoutMs: number;
   maxStdoutBytes: number;
   maxStderrBytes: number;
+  cacheTtlMs: number;
 }): string {
   // These variables can change status semantics. Hash values so neither keys nor
   // telemetry expose credentials or private config contents.
@@ -248,6 +249,9 @@ function scanKey(input: {
       timeoutMs: input.timeoutMs,
       maxStdoutBytes: input.maxStdoutBytes,
       maxStderrBytes: input.maxStderrBytes,
+      // Callers with different reuse windows never share an entry: a 60s
+      // sweep scan must not serve a caller that only accepts a 30s answer.
+      cacheTtlMs: input.cacheTtlMs,
     }))
     .digest("hex");
 }
@@ -356,6 +360,9 @@ export class WorkspaceGitOperationScheduler {
     const timeoutMs = clampInteger(input.timeoutMs, this.timeoutMs, 1, input.onStdout ? 86_400_000 : 120_000);
     const maxStdoutBytes = clampInteger(input.maxStdoutBytes, this.maxStdoutBytes, 1, 128 * 1024 * 1024);
     const maxStderrBytes = clampInteger(input.maxStderrBytes, this.maxStderrBytes, 1, 128 * 1024 * 1024);
+    const cacheTtlMs = input.onStdout || input.bypassSingleFlight
+      ? 0
+      : clampInteger(input.cacheTtlMs, this.defaultCacheTtlMs, 0, 60_000);
     const key = input.onStdout ? `stream:${randomUUID()}` : scanKey({
       canonicalWorkspacePath,
       args: input.args,
@@ -363,11 +370,9 @@ export class WorkspaceGitOperationScheduler {
       timeoutMs,
       maxStdoutBytes,
       maxStderrBytes,
+      cacheTtlMs,
     });
     const inFlightKey = input.bypassSingleFlight ? `${key}#fresh:${randomUUID()}` : key;
-    const cacheTtlMs = input.onStdout || input.bypassSingleFlight
-      ? 0
-      : clampInteger(input.cacheTtlMs, this.defaultCacheTtlMs, 0, 60_000);
     // A correctness-sensitive caller that explicitly disables caching must not
     // consume a result populated earlier by the file browser.
     const cached = cacheTtlMs > 0 ? this.readCache(key) : null;
