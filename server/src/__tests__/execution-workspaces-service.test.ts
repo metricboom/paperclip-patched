@@ -52,7 +52,7 @@ import {
   startRuntimeServicesForWorkspaceControl,
   stopRuntimeServicesForExecutionWorkspace,
 } from "../services/workspace-runtime.ts";
-import { workspaceGitOperationScheduler } from "../services/workspace-git-operation-scheduler.ts";
+import { workspaceGitOperationScheduler, type WorkspaceGitScanInput } from "../services/workspace-git-operation-scheduler.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -645,7 +645,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
   });
 
   describe("reaper git scan reuse", () => {
-    const statusScans = (spy: { mock: { calls: Array<[{ operation: string; fairnessKeys?: readonly string[] }]> } }, workspaceId: string) =>
+    const statusScans = (spy: { mock: { calls: Array<[WorkspaceGitScanInput]> } }, workspaceId: string) =>
       spy.mock.calls.map(([input]) => input).filter((input) =>
         input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${workspaceId}`));
     // Scans that really ran git: a cache hit or a joined in-flight scan is not one.
@@ -748,7 +748,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
   });
 
   describe("close-readiness git scan reuse", () => {
-    const statusScans = (spy: { mock: { calls: Array<[{ operation: string; fairnessKeys?: readonly string[] }]> } }, workspaceId: string) =>
+    const statusScans = (spy: { mock: { calls: Array<[WorkspaceGitScanInput]> } }, workspaceId: string) =>
       spy.mock.calls.map(([input]) => input).filter((input) =>
         input.operation === "execution_workspaces.close_readiness_status" && input.fairnessKeys?.includes(`workspace:${workspaceId}`));
     // Scans that really ran git: a cache hit or a joined in-flight scan is not one.
